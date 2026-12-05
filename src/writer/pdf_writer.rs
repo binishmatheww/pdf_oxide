@@ -2005,8 +2005,12 @@ impl PdfWriter {
         xref_offsets.push((pages_id, output.len()));
         output.extend_from_slice(&serializer.serialize_indirect(pages_id, 0, &pages_obj));
 
-        // Font objects (Base-14)
-        for font_ref in self.fonts.values() {
+        // Font objects (Base-14), by object id: `self.fonts` is a HashMap,
+        // and walking it directly wrote these objects in a different order
+        // on every run, so the same document never had the same bytes.
+        let mut base14_refs: Vec<&ObjectRef> = self.fonts.values().collect();
+        base14_refs.sort_by_key(|font_ref| font_ref.id);
+        for font_ref in base14_refs {
             if let Some(font_obj) = self.objects.get(&font_ref.id) {
                 xref_offsets.push((font_ref.id, output.len()));
                 output.extend_from_slice(&serializer.serialize_indirect(font_ref.id, 0, font_obj));
@@ -2313,6 +2317,26 @@ mod tests {
         assert!(content.contains("BT"));
         assert!(content.contains("(Hello, World!) Tj"));
         assert!(content.contains("ET"));
+    }
+
+    #[test]
+    fn test_same_document_same_bytes() {
+        // Each HashMap gets its own random hash seed, so a writer that walks
+        // one to emit objects produces different bytes for the same input.
+        let render = || {
+            let mut writer = PdfWriter::new();
+            {
+                let mut page = writer.add_letter_page();
+                page.add_text("Hello", 72.0, 720.0, "Helvetica", 12.0);
+                page.add_text("World", 72.0, 700.0, "Times-Bold", 12.0);
+                page.finish();
+            }
+            writer.finish().unwrap()
+        };
+        let first = render();
+        for _ in 0..16 {
+            assert!(render() == first, "the same document rendered to different bytes");
+        }
     }
 
     #[test]
