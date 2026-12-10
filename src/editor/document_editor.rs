@@ -1719,6 +1719,136 @@ impl DocumentEditor {
     /// updates its `/V` entry (and `/AS` for checkboxes/radios), and inserts the
     /// updated object into `modified_objects`. Also sets `/NeedAppearances true`
     /// in the AcroForm dictionary so PDF readers regenerate appearance streams.
+    /// A button field's new value: /V as a name on the field, and on every
+    /// widget (the field itself when it has no /Kids) /AS set to the state it
+    /// draws for that value, else /Off. A checkbox's `true` becomes the widget's
+    /// own "on" state, whatever it is called.
+    fn flush_button_value(
+        &mut self,
+        field_ref: ObjectRef,
+        mut field: HashMap<String, Object>,
+        value: &Object,
+    ) -> Result<()> {
+        // The states a widget can draw: the keys of /AP /N other than /Off.
+        let on_states = |source: &PdfDocument, widget: &HashMap<String, Object>| -> Vec<String> {
+            let normal = widget
+                .get("AP")
+                .and_then(|ap| source.resolve_object(ap).ok())
+                .and_then(|ap| ap.as_dict().and_then(|d| d.get("N").cloned()))
+                .and_then(|n| source.resolve_object(&n).ok());
+            normal
+                .and_then(|n| n.as_dict().map(|d| d.keys().filter(|k| *k != "Off").cloned().collect()))
+                .unwrap_or_default()
+        };
+        // `FormFieldValue` arrives as /Yes or /Off for a checkbox and as a string
+        // (the export value) for a radio.
+        let wanted: Option<String> = match value {
+            Object::Name(n) if n == "Off" => None,
+            Object::Name(n) => Some(n.clone()),
+            Object::String(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
+            _ => None,
+        };
+        // A lone checkbox's "Yes" means its own on state, whatever it is called;
+        // a radio's widgets match the value exactly or are off.
+        let state_for = |states: &[String], lone: bool| -> String {
+            match &wanted {
+                Some(w) if states.iter().any(|s| s == w) => w.clone(),
+                Some(w) if lone && w == "Yes" => states.first().cloned().unwrap_or_else(|| "Yes".to_string()),
+                _ => "Off".to_string(),
+            }
+        };
+
+        let kids: Vec<ObjectRef> = field
+            .get("Kids")
+            .and_then(|k| self.source.resolve_object(k).ok())
+            .and_then(|k| k.as_array().map(|a| a.iter().filter_map(|o| o.as_reference()).collect()))
+            .unwrap_or_default();
+        let mut field_value = "Off".to_string();
+        if kids.is_empty() {
+            let state = state_for(&on_states(&self.source, &field), true);
+            field.insert("AS".to_string(), Object::Name(state.clone()));
+            field_value = state;
+        } else {
+            for kid_ref in kids {
+                let Some(mut kid) = self.source.load_object(kid_ref)?.as_dict().cloned() else {
+                    continue;
+                };
+                let state = state_for(&on_states(&self.source, &kid), false);
+                if state != "Off" {
+                    field_value = state.clone();
+                }
+                kid.insert("AS".to_string(), Object::Name(state));
+                kid.remove("V"); // the value lives on the field
+                self.modified_objects.insert(kid_ref.id, Object::Dictionary(kid));
+            }
+        }
+        field.insert("V".to_string(), Object::Name(field_value));
+        self.modified_objects.insert(field_ref.id, Object::Dictionary(field));
+        Ok(())
+    }
+
+    /// Indices into a choice field's /Opt matching `value` (a string, or an
+    /// array of strings for a multi-select), or `None` when one is not offered.
+    fn choice_indices(&self, field: &HashMap<String, Object>, value: &Object) -> Option<Vec<Object>> {
+        let options: Vec<String> = field
+            .get("Opt")
+            .and_then(|o| self.source.resolve_object(o).ok())?
+            .as_array()?
+            .iter()
+            .map(|o| {
+                // An option is a string, or [export value, display text].
+                let export = o.as_array().and_then(|a| a.first().cloned()).unwrap_or_else(|| o.clone());
+                match export {
+                    Object::String(b) => String::from_utf8_lossy(&b).into_owned(),
+                    other => other.as_name().unwrap_or_default().to_string(),
+                }
+            })
+            .collect();
+        let wanted: Vec<String> = match value {
+            Object::String(b) => vec![String::from_utf8_lossy(b).into_owned()],
+            Object::Array(items) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Object::String(b) => Some(String::from_utf8_lossy(b).into_owned()),
+                    _ => None,
+                })
+                .collect(),
+            _ => return None,
+        };
+        let mut indices = Vec::new();
+        for w in &wanted {
+            indices.push(Object::Integer(options.iter().position(|o| o == w)? as i64));
+        }
+        indices.sort_by_key(|i| i.as_integer());
+        Some(indices)
+    }
+
+    /// `NeedAppearances` makes readers redraw every field, and a checkbox or
+    /// radio is redrawn in ZapfDingbats under the resource name /ZaDb: without
+    /// it in /DR, Poppler draws no mark ("Unknown font tag 'ZaDb'").
+    fn ensure_zadb_in_dr(source: &PdfDocument, acroform: &mut HashMap<String, Object>) {
+        let mut dr = acroform
+            .get("DR")
+            .and_then(|d| source.resolve_object(d).ok())
+            .and_then(|d| d.as_dict().cloned())
+            .unwrap_or_default();
+        let mut fonts = dr
+            .get("Font")
+            .and_then(|f| source.resolve_object(f).ok())
+            .and_then(|f| f.as_dict().cloned())
+            .unwrap_or_default();
+        if fonts.contains_key("ZaDb") {
+            return;
+        }
+        let mut zadb = HashMap::new();
+        zadb.insert("Type".to_string(), Object::Name("Font".to_string()));
+        zadb.insert("Subtype".to_string(), Object::Name("Type1".to_string()));
+        zadb.insert("BaseFont".to_string(), Object::Name("ZapfDingbats".to_string()));
+        fonts.insert("ZaDb".to_string(), Object::Dictionary(zadb));
+        dr.insert("Font".to_string(), Object::Dictionary(fonts));
+        acroform.insert("DR".to_string(), Object::Dictionary(dr));
+    }
+
     fn flush_form_fields_to_modified_objects(&mut self) -> Result<()> {
         use crate::extractors::forms::FieldType;
 
@@ -1752,24 +1882,47 @@ impl DocumentEditor {
 
         // Now load and update each field object
         for (obj_id, obj_gen, new_value, is_button) in &fields_to_flush {
-            let obj_ref = ObjectRef::new(*obj_id, *obj_gen);
-            let original = self.source.load_object(obj_ref)?;
-
-            let dict = match original.as_dict() {
+            // The name lookup can land on a widget of the field (a radio group's
+            // kids share its name): the value belongs on the field, the object
+            // carrying /T, so climb to it first.
+            let mut field_ref = ObjectRef::new(*obj_id, *obj_gen);
+            let mut dict = match self.source.load_object(field_ref)?.as_dict() {
                 Some(d) => d.clone(),
                 None => continue,
             };
+            for _ in 0..16 {
+                if dict.contains_key("T") {
+                    break;
+                }
+                let Some(parent) = dict.get("Parent").and_then(|p| p.as_reference()) else {
+                    break;
+                };
+                match self.source.load_object(parent)?.as_dict() {
+                    Some(d) => {
+                        dict = d.clone();
+                        field_ref = parent;
+                    },
+                    None => break,
+                }
+            }
+
+            if *is_button {
+                self.flush_button_value(field_ref, dict, new_value)?;
+                continue;
+            }
 
             let mut new_dict = dict;
             new_dict.insert("V".to_string(), new_value.clone());
-
-            // For button fields (checkboxes/radios), also update /AS to match /V
-            if *is_button {
-                new_dict.insert("AS".to_string(), new_value.clone());
+            // A choice field's /I (selected indices) wins over /V in some readers
+            // (pdf.js): keep it in step, or drop it when /V is not an option.
+            if new_dict.get("FT").and_then(|t| t.as_name()) == Some("Ch") {
+                new_dict.remove("I");
+                if let Some(indices) = self.choice_indices(&new_dict, new_value) {
+                    new_dict.insert("I".to_string(), Object::Array(indices));
+                }
             }
-
             self.modified_objects
-                .insert(*obj_id, Object::Dictionary(new_dict));
+                .insert(field_ref.id, Object::Dictionary(new_dict));
         }
 
         // Set /NeedAppearances true in the AcroForm dictionary
@@ -1786,6 +1939,7 @@ impl DocumentEditor {
                     if let Some(af_dict) = acroform.as_dict() {
                         let mut new_af = af_dict.clone();
                         new_af.insert("NeedAppearances".to_string(), Object::Boolean(true));
+                        Self::ensure_zadb_in_dr(&self.source, &mut new_af);
                         self.modified_objects
                             .insert(acroform_ref.id, Object::Dictionary(new_af));
                     }
@@ -1793,6 +1947,7 @@ impl DocumentEditor {
                     // AcroForm is an inline dictionary in the catalog — modify catalog
                     let mut new_af = af_dict.clone();
                     new_af.insert("NeedAppearances".to_string(), Object::Boolean(true));
+                    Self::ensure_zadb_in_dr(&self.source, &mut new_af);
                     let mut new_catalog = catalog_dict.clone();
                     new_catalog.insert("AcroForm".to_string(), Object::Dictionary(new_af));
 
@@ -11076,6 +11231,52 @@ mod tests {
     // =========================================================================
     // Issue #262: CLI merge creates blank documents
     // =========================================================================
+
+    #[test]
+    fn test_set_form_field_value_writes_radio_and_choice_where_readers_look() {
+        use crate::editor::form_fields::FormFieldValue;
+        // A radio group (parent field + two widgets) and a combo box with /I.
+        let pdf = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R 7 0 R] >> >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [5 0 R 6 0 R 7 0 R] >> endobj\n\
+4 0 obj << /FT /Btn /Ff 49152 /T (plan) /V /basic /Kids [5 0 R 6 0 R] >> endobj\n\
+5 0 obj << /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [10 10 20 20] /AS /basic \
+/AP << /N << /basic 8 0 R /Off 8 0 R >> >> >> endobj\n\
+6 0 obj << /Type /Annot /Subtype /Widget /Parent 4 0 R /Rect [30 10 40 20] /AS /Off \
+/AP << /N << /plus 8 0 R /Off 8 0 R >> >> >> endobj\n\
+7 0 obj << /Type /Annot /Subtype /Widget /FT /Ch /Ff 131072 /T (country) /Rect [10 40 90 60] \
+/Opt [(India) (Kenya) (Peru)] /V (India) /I [0] >> endobj\n\
+8 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 0 >> stream\n\nendstream endobj\n\
+trailer << /Root 1 0 R >>\n%%EOF\n";
+        let mut editor = DocumentEditor::from_bytes(pdf.to_vec()).unwrap();
+        editor.set_form_field_value("plan", FormFieldValue::Choice("plus".into())).unwrap();
+        editor.set_form_field_value("country", FormFieldValue::Choice("Peru".into())).unwrap();
+        let saved = crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        // Find the field and widgets by /T and /Parent: object ids may move in a rewrite.
+        let mut plan = None;
+        let mut country = None;
+        let mut widgets = Vec::new();
+        for id in 1..40 {
+            let Ok(Object::Dictionary(d)) = saved.load_object(ObjectRef::new(id, 0)) else { continue };
+            match d.get("T").and_then(|t| t.as_string()).map(|t| t.to_vec()) {
+                Some(t) if t == b"plan" => plan = Some(d.clone()),
+                Some(t) if t == b"country" => country = Some(d.clone()),
+                _ if d.get("Subtype").and_then(|s| s.as_name()) == Some("Widget") && d.contains_key("Parent") => {
+                    widgets.push(d.clone())
+                },
+                _ => {},
+            }
+        }
+        let plan = plan.expect("plan field");
+        assert_eq!(plan.get("V").and_then(|v| v.as_name()), Some("plus"), "radio /V is a name on the field");
+        let states: Vec<_> = widgets.iter().map(|w| w.get("AS").and_then(|a| a.as_name()).unwrap().to_string()).collect();
+        assert_eq!(states, vec!["Off".to_string(), "plus".to_string()]);
+        assert!(widgets.iter().all(|w| !w.contains_key("V")), "no /V left on a widget");
+        let country = country.expect("country field");
+        assert_eq!(country.get("I").and_then(|i| i.as_array()).map(|a| a.len()), Some(1));
+        assert_eq!(country.get("I").and_then(|i| i.as_array()).unwrap()[0].as_integer(), Some(2));
+    }
 
     #[test]
     fn test_merge_copies_inherited_attributes_onto_the_page() {
