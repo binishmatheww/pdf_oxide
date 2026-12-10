@@ -1376,8 +1376,32 @@ impl DocumentEditor {
         let page_obj = source.load_object(page_ref)?;
 
         // Strip /Parent before deep import to avoid pulling in the entire
-        // source page tree (which causes cycles and imports unreachable objects)
+        // source page tree (which causes cycles and imports unreachable objects).
+        // First copy down what the page inherits through that parent chain
+        // (ISO 32000-1 §7.7.3.4: Resources, MediaBox, CropBox, Rotate): once
+        // /Parent is gone the page would otherwise lose them, and strict readers
+        // (Poppler) then draw its text with no font.
         let stripped_page = if let Object::Dictionary(mut dict) = page_obj {
+            const INHERITABLE: [&str; 4] = ["Resources", "MediaBox", "CropBox", "Rotate"];
+            let mut parent = dict.get("Parent").cloned();
+            let mut depth = 0;
+            while let Some(Object::Reference(parent_ref)) = parent {
+                if depth > 64 || INHERITABLE.iter().all(|key| dict.contains_key(*key)) {
+                    break;
+                }
+                depth += 1;
+                let Ok(Object::Dictionary(node)) = source.load_object(parent_ref) else {
+                    break;
+                };
+                for key in INHERITABLE {
+                    if !dict.contains_key(key) {
+                        if let Some(value) = node.get(key) {
+                            dict.insert(key.to_string(), value.clone());
+                        }
+                    }
+                }
+                parent = node.get("Parent").cloned();
+            }
             dict.remove("Parent");
             Object::Dictionary(dict)
         } else {
@@ -11052,6 +11076,37 @@ mod tests {
     // =========================================================================
     // Issue #262: CLI merge creates blank documents
     // =========================================================================
+
+    #[test]
+    fn test_merge_copies_inherited_attributes_onto_the_page() {
+        // The merged page keeps its MediaBox and Resources only on its parent /Pages node.
+        let source = b"%PDF-1.4\n\
+1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n\
+2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 400] /Rotate 90 \
+/Resources << /Font << /F1 5 0 R >> >> >> endobj\n\
+3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n\
+4 0 obj << /Length 37 >> stream\nBT /F1 24 Tf 40 300 Td (Charlie) Tj ET\nendstream endobj\n\
+5 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n\
+trailer << /Root 1 0 R >>\n%%EOF\n";
+        let target = crate::api::Pdf::from_text("Target").unwrap().into_bytes();
+        let mut editor = DocumentEditor::from_bytes(target).unwrap();
+        assert_eq!(editor.merge_from_bytes(source).unwrap(), 1);
+        let merged = crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        let page = merged.load_object(merged.get_page_ref(1).unwrap()).unwrap();
+        let page = page.as_dict().unwrap();
+        let resources = merged.resolve_object(page.get("Resources").expect("Resources copied down")).unwrap();
+        let fonts = merged.resolve_object(resources.as_dict().unwrap().get("Font").expect("Font")).unwrap();
+        assert!(fonts.as_dict().unwrap().contains_key("F1"));
+        let media_box = merged.resolve_object(page.get("MediaBox").expect("MediaBox copied down")).unwrap();
+        let corners: Vec<f64> = media_box
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_real().or_else(|| n.as_integer().map(|i| i as f64)).unwrap())
+            .collect();
+        assert_eq!(corners, vec![0.0, 0.0, 300.0, 400.0]);
+        assert_eq!(page.get("Rotate").and_then(|r| r.as_integer()), Some(90));
+    }
 
     #[test]
     fn test_merge_from_bytes_preserves_content() {
