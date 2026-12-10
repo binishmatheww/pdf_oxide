@@ -580,7 +580,8 @@ impl EncryptDictBuilder {
                 &user_hash,
                 revision,
             )?;
-            let perms = algorithms::compute_perms(&file_key, self.permissions, self.encrypt_metadata)?;
+            let perms =
+                algorithms::compute_perms(&file_key, self.permissions, self.encrypt_metadata)?;
             return Ok((
                 EncryptDict {
                     filter: "Standard".to_string(),

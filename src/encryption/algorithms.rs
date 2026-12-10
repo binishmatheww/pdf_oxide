@@ -618,7 +618,11 @@ pub fn compute_u_and_ue(
 ///
 /// Sixteen bytes: P as 4 little-endian bytes, 0xFF ×4, `T`/`F` for EncryptMetadata, `adb`, 4 random
 /// bytes; encrypted with AES-256 in ECB mode (one block: CBC with a zero IV is the same thing).
-pub fn compute_perms(file_key: &[u8], permissions: i32, encrypt_metadata: bool) -> crate::Result<Vec<u8>> {
+pub fn compute_perms(
+    file_key: &[u8],
+    permissions: i32,
+    encrypt_metadata: bool,
+) -> crate::Result<Vec<u8>> {
     let mut block = [0u8; 16];
     block[..4].copy_from_slice(&permissions.to_le_bytes());
     block[4..8].copy_from_slice(&[0xFF; 4]);

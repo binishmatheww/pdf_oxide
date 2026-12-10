@@ -1737,7 +1737,10 @@ impl DocumentEditor {
                 .and_then(|ap| ap.as_dict().and_then(|d| d.get("N").cloned()))
                 .and_then(|n| source.resolve_object(&n).ok());
             normal
-                .and_then(|n| n.as_dict().map(|d| d.keys().filter(|k| *k != "Off").cloned().collect()))
+                .and_then(|n| {
+                    n.as_dict()
+                        .map(|d| d.keys().filter(|k| *k != "Off").cloned().collect())
+                })
                 .unwrap_or_default()
         };
         // `FormFieldValue` arrives as /Yes or /Off for a checkbox and as a string
@@ -1753,7 +1756,9 @@ impl DocumentEditor {
         let state_for = |states: &[String], lone: bool| -> String {
             match &wanted {
                 Some(w) if states.iter().any(|s| s == w) => w.clone(),
-                Some(w) if lone && w == "Yes" => states.first().cloned().unwrap_or_else(|| "Yes".to_string()),
+                Some(w) if lone && w == "Yes" => {
+                    states.first().cloned().unwrap_or_else(|| "Yes".to_string())
+                },
                 _ => "Off".to_string(),
             }
         };
@@ -1761,7 +1766,10 @@ impl DocumentEditor {
         let kids: Vec<ObjectRef> = field
             .get("Kids")
             .and_then(|k| self.source.resolve_object(k).ok())
-            .and_then(|k| k.as_array().map(|a| a.iter().filter_map(|o| o.as_reference()).collect()))
+            .and_then(|k| {
+                k.as_array()
+                    .map(|a| a.iter().filter_map(|o| o.as_reference()).collect())
+            })
             .unwrap_or_default();
         let mut field_value = "Off".to_string();
         if kids.is_empty() {
@@ -1779,17 +1787,23 @@ impl DocumentEditor {
                 }
                 kid.insert("AS".to_string(), Object::Name(state));
                 kid.remove("V"); // the value lives on the field
-                self.modified_objects.insert(kid_ref.id, Object::Dictionary(kid));
+                self.modified_objects
+                    .insert(kid_ref.id, Object::Dictionary(kid));
             }
         }
         field.insert("V".to_string(), Object::Name(field_value));
-        self.modified_objects.insert(field_ref.id, Object::Dictionary(field));
+        self.modified_objects
+            .insert(field_ref.id, Object::Dictionary(field));
         Ok(())
     }
 
     /// Indices into a choice field's /Opt matching `value` (a string, or an
     /// array of strings for a multi-select), or `None` when one is not offered.
-    fn choice_indices(&self, field: &HashMap<String, Object>, value: &Object) -> Option<Vec<Object>> {
+    fn choice_indices(
+        &self,
+        field: &HashMap<String, Object>,
+        value: &Object,
+    ) -> Option<Vec<Object>> {
         let options: Vec<String> = field
             .get("Opt")
             .and_then(|o| self.source.resolve_object(o).ok())?
@@ -1797,7 +1811,10 @@ impl DocumentEditor {
             .iter()
             .map(|o| {
                 // An option is a string, or [export value, display text].
-                let export = o.as_array().and_then(|a| a.first().cloned()).unwrap_or_else(|| o.clone());
+                let export = o
+                    .as_array()
+                    .and_then(|a| a.first().cloned())
+                    .unwrap_or_else(|| o.clone());
                 match export {
                     Object::String(b) => String::from_utf8_lossy(&b).into_owned(),
                     other => other.as_name().unwrap_or_default().to_string(),
@@ -3251,7 +3268,10 @@ impl DocumentEditor {
                                         // (When the source's list could not be read the DOM held
                                         // none of them, and nothing can have been removed.)
                                         if annotations_edited
-                                            && self.source.get_annotations(source_page_index).is_ok()
+                                            && self
+                                                .source
+                                                .get_annotations(source_page_index)
+                                                .is_ok()
                                         {
                                             let mut kept: Vec<HashMap<String, Object>> = self
                                                 .modified_annotations
@@ -11295,27 +11315,43 @@ mod tests {
 8 0 obj << /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length 0 >> stream\n\nendstream endobj\n\
 trailer << /Root 1 0 R >>\n%%EOF\n";
         let mut editor = DocumentEditor::from_bytes(pdf.to_vec()).unwrap();
-        editor.set_form_field_value("plan", FormFieldValue::Choice("plus".into())).unwrap();
-        editor.set_form_field_value("country", FormFieldValue::Choice("Peru".into())).unwrap();
-        let saved = crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        editor
+            .set_form_field_value("plan", FormFieldValue::Choice("plus".into()))
+            .unwrap();
+        editor
+            .set_form_field_value("country", FormFieldValue::Choice("Peru".into()))
+            .unwrap();
+        let saved =
+            crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
         // Find the field and widgets by /T and /Parent: object ids may move in a rewrite.
         let mut plan = None;
         let mut country = None;
         let mut widgets = Vec::new();
         for id in 1..40 {
-            let Ok(Object::Dictionary(d)) = saved.load_object(ObjectRef::new(id, 0)) else { continue };
+            let Ok(Object::Dictionary(d)) = saved.load_object(ObjectRef::new(id, 0)) else {
+                continue;
+            };
             match d.get("T").and_then(|t| t.as_string()).map(|t| t.to_vec()) {
                 Some(t) if t == b"plan" => plan = Some(d.clone()),
                 Some(t) if t == b"country" => country = Some(d.clone()),
-                _ if d.get("Subtype").and_then(|s| s.as_name()) == Some("Widget") && d.contains_key("Parent") => {
+                _ if d.get("Subtype").and_then(|s| s.as_name()) == Some("Widget")
+                    && d.contains_key("Parent") =>
+                {
                     widgets.push(d.clone())
                 },
                 _ => {},
             }
         }
         let plan = plan.expect("plan field");
-        assert_eq!(plan.get("V").and_then(|v| v.as_name()), Some("plus"), "radio /V is a name on the field");
-        let states: Vec<_> = widgets.iter().map(|w| w.get("AS").and_then(|a| a.as_name()).unwrap().to_string()).collect();
+        assert_eq!(
+            plan.get("V").and_then(|v| v.as_name()),
+            Some("plus"),
+            "radio /V is a name on the field"
+        );
+        let states: Vec<_> = widgets
+            .iter()
+            .map(|w| w.get("AS").and_then(|a| a.as_name()).unwrap().to_string())
+            .collect();
         assert_eq!(states, vec!["Off".to_string(), "plus".to_string()]);
         assert!(widgets.iter().all(|w| !w.contains_key("V")), "no /V left on a widget");
         let country = country.expect("country field");
@@ -11326,7 +11362,9 @@ trailer << /Root 1 0 R >>\n%%EOF\n";
     #[test]
     fn test_annotation_removed_through_the_page_dom_leaves_the_file() {
         use crate::writer::TextAnnotation;
-        let mut editor = DocumentEditor::from_bytes(crate::api::Pdf::from_text("Notes").unwrap().into_bytes()).unwrap();
+        let mut editor =
+            DocumentEditor::from_bytes(crate::api::Pdf::from_text("Notes").unwrap().into_bytes())
+                .unwrap();
         let mut page = editor.get_page(0).unwrap();
         page.add_annotation(TextAnnotation::note(Rect::new(10.0, 10.0, 20.0, 20.0), "first"));
         page.add_annotation(TextAnnotation::note(Rect::new(40.0, 10.0, 20.0, 20.0), "second"));
@@ -11339,8 +11377,14 @@ trailer << /Root 1 0 R >>\n%%EOF\n";
         page.remove_annotation(0).unwrap();
         page.add_annotation(TextAnnotation::note(Rect::new(70.0, 10.0, 20.0, 20.0), "third"));
         editor.save_page(page).unwrap();
-        let saved = crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
-        let left: Vec<String> = saved.get_annotations(0).unwrap().into_iter().filter_map(|a| a.contents).collect();
+        let saved =
+            crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        let left: Vec<String> = saved
+            .get_annotations(0)
+            .unwrap()
+            .into_iter()
+            .filter_map(|a| a.contents)
+            .collect();
         assert_eq!(left, vec!["second".to_string(), "third".to_string()]);
     }
 
@@ -11358,18 +11402,29 @@ trailer << /Root 1 0 R >>\n%%EOF\n";
         let target = crate::api::Pdf::from_text("Target").unwrap().into_bytes();
         let mut editor = DocumentEditor::from_bytes(target).unwrap();
         assert_eq!(editor.merge_from_bytes(source).unwrap(), 1);
-        let merged = crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        let merged =
+            crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
         let page = merged.load_object(merged.get_page_ref(1).unwrap()).unwrap();
         let page = page.as_dict().unwrap();
-        let resources = merged.resolve_object(page.get("Resources").expect("Resources copied down")).unwrap();
-        let fonts = merged.resolve_object(resources.as_dict().unwrap().get("Font").expect("Font")).unwrap();
+        let resources = merged
+            .resolve_object(page.get("Resources").expect("Resources copied down"))
+            .unwrap();
+        let fonts = merged
+            .resolve_object(resources.as_dict().unwrap().get("Font").expect("Font"))
+            .unwrap();
         assert!(fonts.as_dict().unwrap().contains_key("F1"));
-        let media_box = merged.resolve_object(page.get("MediaBox").expect("MediaBox copied down")).unwrap();
+        let media_box = merged
+            .resolve_object(page.get("MediaBox").expect("MediaBox copied down"))
+            .unwrap();
         let corners: Vec<f64> = media_box
             .as_array()
             .unwrap()
             .iter()
-            .map(|n| n.as_real().or_else(|| n.as_integer().map(|i| i as f64)).unwrap())
+            .map(|n| {
+                n.as_real()
+                    .or_else(|| n.as_integer().map(|i| i as f64))
+                    .unwrap()
+            })
             .collect();
         assert_eq!(corners, vec![0.0, 0.0, 300.0, 400.0]);
         assert_eq!(page.get("Rotate").and_then(|r| r.as_integer()), Some(90));
