@@ -3220,7 +3220,11 @@ impl DocumentEditor {
                                 }
 
                                 // Add new annotations and form fields to the page's /Annots array
-                                if !new_annotation_ids.is_empty() || !new_form_field_ids.is_empty()
+                                let annotations_edited =
+                                    self.modified_annotations.contains_key(&source_page_index);
+                                if !new_annotation_ids.is_empty()
+                                    || !new_form_field_ids.is_empty()
+                                    || annotations_edited
                                 {
                                     if let Some(page_dict) = final_page_obj.as_dict() {
                                         let mut new_dict = page_dict.clone();
@@ -3237,6 +3241,47 @@ impl DocumentEditor {
                                             },
                                             _ => vec![],
                                         };
+
+                                        // An annotation removed through the page DOM must leave
+                                        // /Annots too: only new ones were ever appended, so a
+                                        // removal never reached the file. The DOM loaded every
+                                        // entry that is a reference to a parsable annotation
+                                        // and keeps its dictionary; keep those still in its
+                                        // list (one for one), and every entry it never loaded.
+                                        // (When the source's list could not be read the DOM held
+                                        // none of them, and nothing can have been removed.)
+                                        if annotations_edited
+                                            && self.source.get_annotations(source_page_index).is_ok()
+                                        {
+                                            let mut kept: Vec<HashMap<String, Object>> = self
+                                                .modified_annotations
+                                                .get(&source_page_index)
+                                                .map(|list| {
+                                                    list.iter()
+                                                        .filter(|a| !a.is_new())
+                                                        .filter_map(|a| a.original())
+                                                        .filter_map(|o| o.raw_dict.clone())
+                                                        .collect()
+                                                })
+                                                .unwrap_or_default();
+                                            annots_array.retain(|entry| {
+                                                let Object::Reference(r) = entry else {
+                                                    return true;
+                                                };
+                                                let Ok(Object::Dictionary(dict)) =
+                                                    self.source.load_object(*r)
+                                                else {
+                                                    return true;
+                                                };
+                                                match kept.iter().position(|k| *k == dict) {
+                                                    Some(i) => {
+                                                        kept.swap_remove(i);
+                                                        true
+                                                    },
+                                                    None => false,
+                                                }
+                                            });
+                                        }
 
                                         // Add references to new annotations
                                         for annot_id in &new_annotation_ids {
@@ -11276,6 +11321,27 @@ trailer << /Root 1 0 R >>\n%%EOF\n";
         let country = country.expect("country field");
         assert_eq!(country.get("I").and_then(|i| i.as_array()).map(|a| a.len()), Some(1));
         assert_eq!(country.get("I").and_then(|i| i.as_array()).unwrap()[0].as_integer(), Some(2));
+    }
+
+    #[test]
+    fn test_annotation_removed_through_the_page_dom_leaves_the_file() {
+        use crate::writer::TextAnnotation;
+        let mut editor = DocumentEditor::from_bytes(crate::api::Pdf::from_text("Notes").unwrap().into_bytes()).unwrap();
+        let mut page = editor.get_page(0).unwrap();
+        page.add_annotation(TextAnnotation::note(Rect::new(10.0, 10.0, 20.0, 20.0), "first"));
+        page.add_annotation(TextAnnotation::note(Rect::new(40.0, 10.0, 20.0, 20.0), "second"));
+        editor.save_page(page).unwrap();
+        let two = editor.save_to_bytes().unwrap();
+
+        let mut editor = DocumentEditor::from_bytes(two).unwrap();
+        let mut page = editor.get_page(0).unwrap();
+        assert_eq!(page.annotation_count(), 2);
+        page.remove_annotation(0).unwrap();
+        page.add_annotation(TextAnnotation::note(Rect::new(70.0, 10.0, 20.0, 20.0), "third"));
+        editor.save_page(page).unwrap();
+        let saved = crate::document::PdfDocument::from_bytes(editor.save_to_bytes().unwrap()).unwrap();
+        let left: Vec<String> = saved.get_annotations(0).unwrap().into_iter().filter_map(|a| a.contents).collect();
+        assert_eq!(left, vec!["second".to_string(), "third".to_string()]);
     }
 
     #[test]
