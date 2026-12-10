@@ -452,6 +452,18 @@ pub enum Annotation {
 impl Annotation {
     /// Build the annotation dictionary.
     pub fn build(&self, page_refs: &[ObjectRef]) -> HashMap<String, Object> {
+        let mut dict = self.build_dictionary(page_refs);
+        // Mark-up made here carries no drawing of its own; give it one, or strict viewers show
+        // nothing and a flattener has nothing to bake.
+        if !dict.contains_key("AP") {
+            if let Some(ap) = super::markup_appearance::appearance_for(&dict) {
+                dict.insert("AP".to_string(), ap);
+            }
+        }
+        dict
+    }
+
+    fn build_dictionary(&self, page_refs: &[ObjectRef]) -> HashMap<String, Object> {
         match self {
             Annotation::Link(link) => link.build(page_refs),
             Annotation::TextMarkup(markup) => markup.build(page_refs),

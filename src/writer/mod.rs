@@ -62,6 +62,7 @@ mod freetext;
 mod graphics_state;
 mod image_handler;
 mod ink;
+mod markup_appearance;
 pub mod layers;
 pub mod linearization;
 mod movie;
