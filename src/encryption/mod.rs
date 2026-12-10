@@ -580,6 +580,7 @@ impl EncryptDictBuilder {
                 &user_hash,
                 revision,
             )?;
+            let perms = algorithms::compute_perms(&file_key, self.permissions, self.encrypt_metadata)?;
             return Ok((
                 EncryptDict {
                     filter: "Standard".to_string(),
@@ -593,7 +594,7 @@ impl EncryptDictBuilder {
                     encrypt_metadata: self.encrypt_metadata,
                     owner_encryption: Some(owner_encryption),
                     user_encryption: Some(user_encryption),
-                    perms: None,
+                    perms: Some(perms),
                     stream_crypt_method: None,
                 },
                 // The key /UE and /OE wrap. Streams must use this one.

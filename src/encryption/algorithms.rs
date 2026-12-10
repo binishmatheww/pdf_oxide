@@ -612,6 +612,24 @@ pub fn compute_u_and_ue(
     Ok((u, ue, file_key))
 }
 
+/// PDF 2.0 Algorithm 10: compute /Perms for R>=5 — the permissions, sealed with the file key so a
+/// reader can tell they were not changed. Required for R6 (ISO 32000-2 Table 21); pdf.js refuses an R6
+/// file without it.
+///
+/// Sixteen bytes: P as 4 little-endian bytes, 0xFF ×4, `T`/`F` for EncryptMetadata, `adb`, 4 random
+/// bytes; encrypted with AES-256 in ECB mode (one block: CBC with a zero IV is the same thing).
+pub fn compute_perms(file_key: &[u8], permissions: i32, encrypt_metadata: bool) -> crate::Result<Vec<u8>> {
+    let mut block = [0u8; 16];
+    block[..4].copy_from_slice(&permissions.to_le_bytes());
+    block[4..8].copy_from_slice(&[0xFF; 4]);
+    block[8] = if encrypt_metadata { b'T' } else { b'F' };
+    block[9..12].copy_from_slice(b"adb");
+    block[12..16].copy_from_slice(&generate_random_bytes(4)?);
+    let sealed = super::aes::aes256_encrypt_no_padding(&file_key[..32], &[0u8; 16], &block)
+        .map_err(|e| crate::Error::Encode(format!("/Perms: {e}")))?;
+    Ok(sealed[..16].to_vec())
+}
+
 /// PDF 2.0 Algorithm 9: compute O and OE for R>=5.
 ///
 /// Returns `(O, OE)` where:
@@ -1383,5 +1401,22 @@ mod tests {
         )
         .unwrap();
         assert!(result.is_none());
+    }
+}
+
+#[cfg(test)]
+mod perms_tests {
+    use super::*;
+
+    #[test]
+    fn perms_unseals_to_the_permissions_and_the_adb_marker() {
+        let key = [7u8; 32];
+        let sealed = compute_perms(&key, -3904, true).unwrap();
+        assert_eq!(sealed.len(), 16);
+        let open = super::super::aes::aes256_decrypt_no_padding(&key, &[0u8; 16], &sealed).unwrap();
+        assert_eq!(&open[..4], &(-3904i32).to_le_bytes());
+        assert_eq!(&open[4..8], &[0xFF; 4]);
+        assert_eq!(open[8], b'T');
+        assert_eq!(&open[9..12], b"adb");
     }
 }
