@@ -144,6 +144,10 @@ pub enum ContentStreamOp {
     ShowTextArray(Vec<TextArrayItem>),
     /// Set character spacing (Tc)
     SetCharacterSpacing(f32),
+    /// Set text rendering mode (Tr): 0 fill … 3 neither fill nor stroke (invisible) … 7 clip
+    SetTextRenderMode(u8),
+    /// Set horizontal scaling in percent (Tz)
+    SetHorizontalScaling(f32),
     /// Set word spacing (Tw)
     SetWordSpacing(f32),
     /// Set text leading (TL)
@@ -1004,9 +1008,25 @@ impl ContentStreamBuilder {
         let font_name = self.map_font_name(&text.font.name, text.style.weight.is_bold());
         self.set_font(&font_name, text.font.size);
 
+        // Invisible text and horizontal scaling are text-state parameters that outlive this
+        // element's `ShowText`, so each is reset right after it.
+        if text.style.invisible {
+            self.op(ContentStreamOp::SetTextRenderMode(3));
+        }
+        if let Some(scale) = text.style.horizontal_scaling {
+            self.op(ContentStreamOp::SetHorizontalScaling(scale));
+        }
+
         // Position and show text
         self.op(ContentStreamOp::SetTextMatrix(1.0, 0.0, 0.0, 1.0, text.bbox.x, text.bbox.y));
         self.op(ContentStreamOp::ShowText(text.text.clone()));
+
+        if text.style.invisible {
+            self.op(ContentStreamOp::SetTextRenderMode(0));
+        }
+        if text.style.horizontal_scaling.is_some() {
+            self.op(ContentStreamOp::SetHorizontalScaling(100.0));
+        }
 
         if is_artifact {
             self.end_text();
@@ -1638,6 +1658,8 @@ impl ContentStreamBuilder {
                 write!(w, "] TJ")
             },
             ContentStreamOp::SetCharacterSpacing(spacing) => write!(w, "{} Tc", spacing),
+            ContentStreamOp::SetTextRenderMode(mode) => write!(w, "{} Tr", mode),
+            ContentStreamOp::SetHorizontalScaling(scale) => write!(w, "{} Tz", scale),
             ContentStreamOp::SetWordSpacing(spacing) => write!(w, "{} Tw", spacing),
             ContentStreamOp::SetTextLeading(leading) => write!(w, "{} TL", leading),
             ContentStreamOp::NextLine => write!(w, "T*"),
@@ -1822,6 +1844,38 @@ mod tests {
         assert!(content.contains("/Helvetica 12 Tf"));
         assert!(content.contains("(Hello, World!) Tj"));
         assert!(content.contains("ET"));
+    }
+
+    #[test]
+    fn test_invisible_scaled_text_resets_text_state() {
+        let style = TextStyle {
+            invisible: true,
+            horizontal_scaling: Some(85.0),
+            ..TextStyle::default()
+        };
+        let mut builder = ContentStreamBuilder::new();
+        builder.add_element(&ContentElement::Text(TextContent::new(
+            "Hidden",
+            Rect::new(10.0, 20.0, 40.0, 12.0),
+            FontSpec::new("Helvetica", 12.0),
+            style,
+        )));
+        builder.add_element(&ContentElement::Text(TextContent::new(
+            "Shown",
+            Rect::new(10.0, 40.0, 40.0, 12.0),
+            FontSpec::new("Helvetica", 12.0),
+            TextStyle::default(),
+        )));
+        builder.end_text();
+        let content = String::from_utf8_lossy(&builder.build().unwrap()).to_string();
+        let at = |needle: &str| {
+            content
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle} in {content}"))
+        };
+        assert!(at("3 Tr") < at("(Hidden) Tj") && at("85 Tz") < at("(Hidden) Tj"), "{content}");
+        assert!(at("(Hidden) Tj") < at("0 Tr") && at("0 Tr") < at("(Shown) Tj"), "{content}");
+        assert!(at("100 Tz") < at("(Shown) Tj"), "{content}");
     }
 
     #[test]

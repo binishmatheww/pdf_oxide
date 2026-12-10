@@ -133,6 +133,8 @@ impl From<TextSpan> for TextContent {
                 color: span.color,
                 underline: false,
                 strikethrough: false,
+                invisible: false,
+                horizontal_scaling: None,
             },
             reading_order: Some(span.sequence),
             artifact_type: span.artifact_type,
@@ -247,6 +249,12 @@ pub struct TextStyle {
     pub underline: bool,
     /// Whether the text has a strikethrough
     pub strikethrough: bool,
+    /// Draw nothing (text render mode 3, ISO 32000-1 §9.3.6) while keeping the text extractable,
+    /// selectable and searchable: the text layer OCR puts over a scanned page.
+    pub invisible: bool,
+    /// Horizontal scaling in percent (`Tz`), to stretch or squeeze the glyphs to a known width.
+    /// `None` leaves it at 100.
+    pub horizontal_scaling: Option<f32>,
 }
 
 impl TextStyle {
