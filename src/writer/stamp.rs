@@ -111,6 +111,12 @@ pub struct StampAnnotation {
     pub modification_date: Option<String>,
     /// Opacity (0.0 = transparent, 1.0 = opaque)
     pub opacity: Option<f32>,
+    /// Annotation name (NM): a text unique among the page's annotations, so an application can find
+    /// its own stamp again after the file is saved and reopened (ISO 32000-1 §12.5.2).
+    pub name: Option<String>,
+    /// A picture drawn as the stamp's normal appearance, fitted to `rect` (e.g. a signature image with
+    /// a transparent background). Without one, readers draw the stamp from its `Name`.
+    pub image: Option<super::image_handler::ImageData>,
 }
 
 impl StampAnnotation {
@@ -126,7 +132,21 @@ impl StampAnnotation {
             creation_date: None,
             modification_date: None,
             opacity: None,
+            name: None,
+            image: None,
         }
+    }
+
+    /// Set the annotation name (NM).
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Draw this picture as the stamp (its alpha, if any, becomes a soft mask).
+    pub fn with_image(mut self, image: super::image_handler::ImageData) -> Self {
+        self.image = Some(image);
+        self
     }
 
     /// Create an "Approved" stamp.
@@ -297,7 +317,67 @@ impl StampAnnotation {
             dict.insert("M".to_string(), Object::text_string(date));
         }
 
+        if let Some(ref name) = self.name {
+            dict.insert("NM".to_string(), Object::text_string(name));
+        }
+
+        if let Some(ref image) = self.image {
+            dict.insert("AP".to_string(), self.image_appearance(image));
+        }
+
         dict
+    }
+
+    /// `/AP << /N form >>`: a form the size of `rect` that paints the image over all of it. The streams
+    /// are inline here; the writer hoists them (and the image and mask inside) into indirect objects.
+    fn image_appearance(&self, image: &super::image_handler::ImageData) -> Object {
+        let (w, h) = (self.rect.width as f64, self.rect.height as f64);
+        let mut picture = image.build_xobject_dict();
+        if let (Some(mask_dict), Some(mask)) =
+            (image.build_soft_mask_dict(), image.soft_mask.as_ref())
+        {
+            picture.insert(
+                "SMask".to_string(),
+                Object::Stream {
+                    dict: mask_dict,
+                    data: bytes::Bytes::from(mask.clone()),
+                },
+            );
+        }
+        let mut xobjects = HashMap::new();
+        xobjects.insert(
+            "Im0".to_string(),
+            Object::Stream {
+                dict: picture,
+                data: bytes::Bytes::from(image.data.clone()),
+            },
+        );
+        let mut resources = HashMap::new();
+        resources.insert("XObject".to_string(), Object::Dictionary(xobjects));
+        let ops = format!("q {w} 0 0 {h} 0 0 cm /Im0 Do Q");
+        let mut form = HashMap::new();
+        form.insert("Type".to_string(), Object::Name("XObject".to_string()));
+        form.insert("Subtype".to_string(), Object::Name("Form".to_string()));
+        form.insert(
+            "BBox".to_string(),
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(w),
+                Object::Real(h),
+            ]),
+        );
+        form.insert("Resources".to_string(), Object::Dictionary(resources));
+        form.insert("Length".to_string(), Object::Integer(ops.len() as i64));
+        let mut ap = HashMap::new();
+        ap.insert(
+            "N".to_string(),
+            Object::Stream {
+                dict: form,
+                data: bytes::Bytes::from(ops.into_bytes()),
+            },
+        );
+        Object::Dictionary(ap)
     }
 
     /// Get the bounding rectangle.

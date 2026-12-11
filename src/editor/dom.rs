@@ -854,7 +854,22 @@ impl AnnotationWrapper {
         }
     }
 
-    /// Set the rectangle bounds of the annotation.
+    /// The annotation's name (NM), the handle an application gives its own annotations to find them
+    /// again after a save and reopen.
+    pub fn name(&self) -> Option<String> {
+        if let Some(WriteAnnotation::Stamp(stamp)) = &self.writer_annotation {
+            return stamp.name.clone();
+        }
+        match self.raw_dict()?.get("NM")? {
+            crate::object::Object::String(bytes) => {
+                Some(crate::optional_content::decode_pdf_text_string(bytes))
+            },
+            _ => None,
+        }
+    }
+
+    /// Set the rectangle bounds of the annotation. On an annotation read from the file this moves (or
+    /// resizes) it when the document is saved; its appearance is fitted to the new rectangle.
     pub fn set_rect(&mut self, rect: Rect) {
         if let Some(ref mut original) = self.original {
             original.rect = Some([

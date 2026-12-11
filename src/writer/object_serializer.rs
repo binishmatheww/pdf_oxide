@@ -424,24 +424,16 @@ pub(crate) fn hoist_appearance_streams(
     next_id: &mut u32,
 ) -> Vec<(u32, Object)> {
     let mut extracted = Vec::new();
-    let mut hoist = |slot: &mut Object, out: &mut Vec<(u32, Object)>| {
-        if matches!(slot, Object::Stream { .. }) {
-            let id = *next_id;
-            *next_id += 1;
-            let stream = std::mem::replace(slot, Object::Reference(ObjectRef::new(id, 0)));
-            out.push((id, stream));
-        }
-    };
 
     if let Some(Object::Dictionary(ap)) = annot_dict.get_mut("AP") {
         for key in ["N", "D", "R"] {
             match ap.get_mut(key) {
-                Some(slot @ Object::Stream { .. }) => hoist(slot, &mut extracted),
+                Some(slot @ Object::Stream { .. }) => hoist_stream(slot, next_id, &mut extracted),
                 // A sub-dictionary of named appearance states (e.g. a
                 // checkbox's `/On` and `/Off`); hoist each state's stream.
                 Some(Object::Dictionary(states)) => {
                     for state in states.values_mut() {
-                        hoist(state, &mut extracted);
+                        hoist_stream(state, next_id, &mut extracted);
                     }
                 },
                 _ => {},
@@ -452,6 +444,31 @@ pub(crate) fn hoist_appearance_streams(
     extracted
 }
 
+/// Replace `slot`, if it is a stream, with a reference to a fresh id, after first hoisting every stream
+/// nested in its dictionary (an appearance form's image XObject, that image's /SMask, …): a stream
+/// inside a stream's dictionary is just as illegal as one inside the annotation's.
+fn hoist_stream(slot: &mut Object, next_id: &mut u32, out: &mut Vec<(u32, Object)>) {
+    let Object::Stream { dict, .. } = slot else {
+        return;
+    };
+    for value in dict.values_mut() {
+        hoist_nested(value, next_id, out);
+    }
+    let id = *next_id;
+    *next_id += 1;
+    let stream = std::mem::replace(slot, Object::Reference(ObjectRef::new(id, 0)));
+    out.push((id, stream));
+}
+
+fn hoist_nested(value: &mut Object, next_id: &mut u32, out: &mut Vec<(u32, Object)>) {
+    match value {
+        Object::Stream { .. } => hoist_stream(value, next_id, out),
+        Object::Dictionary(d) => d.values_mut().for_each(|v| hoist_nested(v, next_id, out)),
+        Object::Array(a) => a.iter_mut().for_each(|v| hoist_nested(v, next_id, out)),
+        _ => {},
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -460,6 +477,61 @@ mod tests {
     fn test_serialize_null() {
         let s = ObjectSerializer::new();
         assert_eq!(s.serialize_to_string(&Object::Null), "null");
+    }
+
+    #[test]
+    fn test_hoist_reaches_streams_inside_an_appearance() {
+        // /AP /N form → /Resources /XObject /Im0 image → /SMask mask: three streams, all hoisted.
+        let Object::Stream {
+            dict: mut image,
+            data,
+        } = stream("image")
+        else {
+            unreachable!()
+        };
+        image.insert("SMask".to_string(), stream("mask"));
+        let mut xobjects = HashMap::new();
+        xobjects.insert("Im0".to_string(), Object::Stream { dict: image, data });
+        let mut resources = HashMap::new();
+        resources.insert("XObject".to_string(), Object::Dictionary(xobjects));
+        let Object::Stream {
+            dict: mut form,
+            data,
+        } = stream("form")
+        else {
+            unreachable!()
+        };
+        form.insert("Resources".to_string(), Object::Dictionary(resources));
+        let mut ap = HashMap::new();
+        ap.insert("N".to_string(), Object::Stream { dict: form, data });
+        let mut annot = HashMap::new();
+        annot.insert("AP".to_string(), Object::Dictionary(ap));
+
+        let mut next = 10;
+        let hoisted = hoist_appearance_streams(&mut annot, &mut next);
+        let tags: Vec<String> = hoisted
+            .iter()
+            .map(|(_, s)| match s {
+                Object::Stream { data, .. } => String::from_utf8(data.to_vec()).unwrap(),
+                _ => panic!("not a stream"),
+            })
+            .collect();
+        assert_eq!(tags, ["mask", "image", "form"], "innermost first");
+        assert_eq!(next, 13);
+        fn no_inline_stream(o: &Object) -> bool {
+            match o {
+                Object::Stream { dict, .. } => dict.values().all(no_inline_stream),
+                Object::Dictionary(d) => d
+                    .values()
+                    .all(|v| !matches!(v, Object::Stream { .. }) && no_inline_stream(v)),
+                Object::Array(a) => a
+                    .iter()
+                    .all(|v| !matches!(v, Object::Stream { .. }) && no_inline_stream(v)),
+                _ => true,
+            }
+        }
+        assert!(hoisted.iter().all(|(_, s)| no_inline_stream(s)));
+        assert!(no_inline_stream(&Object::Dictionary(annot)));
     }
 
     fn stream(tag: &str) -> Object {

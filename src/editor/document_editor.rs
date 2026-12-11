@@ -1609,6 +1609,9 @@ impl DocumentEditor {
         // Start incremental update section
         let update_start = original_len as u64;
 
+        // Annotations moved through the page DOM, likewise
+        self.flush_moved_annotations_to_modified_objects()?;
+
         // Sync form field changes into modified_objects before writing
         if self.acroform_modified {
             self.flush_form_fields_to_modified_objects()?;
@@ -1864,6 +1867,77 @@ impl DocumentEditor {
         fonts.insert("ZaDb".to_string(), Object::Dictionary(zadb));
         dr.insert("Font".to_string(), Object::Dictionary(fonts));
         acroform.insert("DR".to_string(), Object::Dictionary(dr));
+    }
+
+    /// Annotations read from the file and then moved (or recoloured, or given new contents) through the
+    /// page DOM: stage each one's dictionary, with those entries replaced, in `modified_objects` under its
+    /// own object number, so the save rewrites it in place and keeps everything else it carries (/AP,
+    /// /NM, /Popup, …). An appearance is fitted to /Rect by readers, so a moved or resized stamp is drawn
+    /// in its new place. The DOM does not keep object numbers, so each is found in the page's /Annots by
+    /// its original dictionary, one for one (as removal is).
+    fn flush_moved_annotations_to_modified_objects(&mut self) -> Result<()> {
+        let pages: Vec<usize> = self.modified_annotations.keys().copied().collect();
+        for page in pages {
+            let moved: Vec<(HashMap<String, Object>, crate::annotations::Annotation)> = self
+                .modified_annotations
+                .get(&page)
+                .map(|list| {
+                    list.iter()
+                        .filter(|a| !a.is_new() && a.is_modified())
+                        .filter_map(|a| a.original())
+                        .filter_map(|o| o.raw_dict.clone().map(|d| (d, o.clone())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if moved.is_empty() {
+                continue;
+            }
+            let page_ref = self.source.get_page_ref(page)?;
+            let Some(page_dict) = self.source.load_object(page_ref)?.as_dict().cloned() else {
+                continue;
+            };
+            let annots = match page_dict.get("Annots") {
+                Some(Object::Array(entries)) => entries.clone(),
+                Some(Object::Reference(r)) => match self.source.load_object(*r)? {
+                    Object::Array(entries) => entries,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let mut taken = vec![false; moved.len()];
+            for entry in annots {
+                let Object::Reference(r) = entry else {
+                    continue;
+                };
+                let Ok(Object::Dictionary(dict)) = self.source.load_object(r) else {
+                    continue;
+                };
+                let Some(i) = (0..moved.len()).find(|&i| !taken[i] && moved[i].0 == dict) else {
+                    continue;
+                };
+                taken[i] = true;
+                let edited = &moved[i].1;
+                let mut dict = dict;
+                if let Some(rect) = edited.rect {
+                    dict.insert(
+                        "Rect".to_string(),
+                        Object::Array(rect.iter().map(|v| Object::Real(*v)).collect()),
+                    );
+                }
+                if let Some(ref contents) = edited.contents {
+                    dict.insert("Contents".to_string(), Object::text_string(contents));
+                }
+                if let Some(ref colour) = edited.color {
+                    dict.insert(
+                        "C".to_string(),
+                        Object::Array(colour.iter().map(|v| Object::Real(*v)).collect()),
+                    );
+                }
+                self.modified_objects.insert(r.id, Object::Dictionary(dict));
+                self.is_modified = true;
+            }
+        }
+        Ok(())
     }
 
     fn flush_form_fields_to_modified_objects(&mut self) -> Result<()> {
@@ -2284,6 +2358,9 @@ impl DocumentEditor {
                 }
             }
         }
+
+        // Annotations moved through the page DOM are rewritten in place, as fields are below.
+        self.flush_moved_annotations_to_modified_objects()?;
 
         // Pre-allocate form field IDs and build AcroForm if we have form field changes
         // Stores: (page_index, object_id, wrapper, is_root_field)
