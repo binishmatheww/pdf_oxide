@@ -131,6 +131,11 @@ fn system_fontdb() -> std::sync::Arc<fontdb::Database> {
         .get_or_init(|| {
             let mut db = fontdb::Database::new();
             db.load_system_fonts();
+            // fontdb's `load_system_fonts` skips Android (its unix branch excludes it), which
+            // left the database empty there: every non-embedded font fell through to
+            // `render_text_fallback`'s solid rectangles. Android keeps its fonts here.
+            #[cfg(target_os = "android")]
+            db.load_fonts_dir("/system/fonts");
             // Guarantee a CJK-covering face exists no matter which fonts the
             // host has installed. Registered under its real family name
             // ("Droid Sans Fallback"), so the existing fallback resolver only
@@ -1021,12 +1026,31 @@ impl TextRasterizer {
             variants.push("Times New Roman".to_string());
             variants.push("Liberation Serif".to_string());
             variants.push("DejaVu Serif".to_string());
+            variants.push("Noto Serif".to_string()); // Android
+        }
+        // Courier is one of the standard 14: keep it fixed-width where the host has one.
+        if clean_name.contains("Courier") || clean_name.contains("Mono") {
+            variants.push("Courier New".to_string());
+            variants.push("Liberation Mono".to_string());
+            variants.push("DejaVu Sans Mono".to_string());
+            variants.push("Droid Sans Mono".to_string()); // Android
         }
         variants.push("Arial".to_string());
         variants.push("Helvetica".to_string());
         variants.push("Liberation Sans".to_string());
         variants.push("DejaVu Sans".to_string());
         variants.push("Noto Sans".to_string());
+        // Android: Roboto ships only as a variable font, which fontdb lists as one regular face,
+        // so a bold or italic request would come back regular. Source Sans Pro ships static
+        // bold and italic faces.
+        let styled = pdf_font_name.contains("Bold")
+            || pdf_font_name.contains("Black")
+            || pdf_font_name.contains("Italic")
+            || pdf_font_name.contains("Oblique");
+        if !styled {
+            variants.push("Roboto".to_string());
+        }
+        variants.push("Source Sans Pro".to_string());
         variants.push("FreeSans".to_string());
 
         let weight = if pdf_font_name.contains("Bold") || pdf_font_name.contains("Black") {
