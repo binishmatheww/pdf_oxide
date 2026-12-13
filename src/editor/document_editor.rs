@@ -1843,6 +1843,113 @@ impl DocumentEditor {
         Some(indices)
     }
 
+    /// Draw `text` into a fresh `/AP /N` on every widget of the field at
+    /// `field_ref` (the field itself when it has no widget kids), the way the
+    /// flattener draws a changed value. `NeedAppearances` alone is not enough:
+    /// many readers, ours among them, draw the stored `/AP` and would show the
+    /// old value. A widget that cannot be drawn keeps its appearance.
+    fn write_widget_appearances(&mut self, field_ref: ObjectRef, text: &str) -> Result<()> {
+        use crate::annotation_types::WidgetFieldType;
+
+        let field = match self.modified_objects.get(&field_ref.id) {
+            Some(Object::Dictionary(d)) => d.clone(),
+            _ => return Ok(()),
+        };
+        let kids: Vec<ObjectRef> = field
+            .get("Kids")
+            .and_then(|k| self.source.resolve_object(k).ok())
+            .and_then(|k| k.as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|k| k.as_reference())
+            .collect();
+        let widgets: Vec<ObjectRef> = if kids.is_empty() {
+            vec![field_ref]
+        } else {
+            // Kids carrying /T are child fields with values of their own.
+            kids.into_iter()
+                .filter(|k| {
+                    self.source
+                        .load_object(*k)
+                        .ok()
+                        .and_then(|o| o.as_dict().map(|d| !d.contains_key("T")))
+                        .unwrap_or(false)
+                })
+                .collect()
+        };
+
+        for widget in widgets {
+            let Ok(mut annotation) = self.source.parse_annotation(widget) else {
+                continue;
+            };
+            match annotation.field_type {
+                Some(WidgetFieldType::Choice { ref options, .. }) => {
+                    annotation.field_type = Some(WidgetFieldType::Choice {
+                        options: options.clone(),
+                        selected: Some(text.to_string()),
+                    });
+                },
+                Some(WidgetFieldType::Text) => annotation.field_value = Some(text.to_string()),
+                _ => continue,
+            }
+            let appearance = match self.regenerate_text_appearance_embedded(&annotation, text)? {
+                Some(a) => a,
+                None => match self.generate_widget_appearance(&annotation)? {
+                    Some(a) => a,
+                    None => continue,
+                },
+            };
+
+            let mut form = HashMap::new();
+            form.insert("Type".to_string(), Object::Name("XObject".to_string()));
+            form.insert("Subtype".to_string(), Object::Name("Form".to_string()));
+            form.insert(
+                "BBox".to_string(),
+                Object::Array(
+                    appearance
+                        .bbox
+                        .iter()
+                        .map(|v| Object::Real(*v as f64))
+                        .collect(),
+                ),
+            );
+            if let Some(m) = appearance.matrix {
+                form.insert(
+                    "Matrix".to_string(),
+                    Object::Array(m.iter().map(|v| Object::Real(*v as f64)).collect()),
+                );
+            }
+            if let Some(resources) = appearance.resources {
+                form.insert("Resources".to_string(), resources);
+            }
+            let id = self.allocate_object_id();
+            self.modified_objects.insert(
+                id,
+                Object::Stream {
+                    dict: form,
+                    data: appearance.content.into(),
+                },
+            );
+            for (extra_id, extra) in appearance.extra_objects {
+                self.modified_objects.insert(extra_id, extra);
+            }
+
+            let mut dict = match self.modified_objects.get(&widget.id) {
+                Some(Object::Dictionary(d)) => d.clone(),
+                _ => match self.source.load_object(widget)?.as_dict() {
+                    Some(d) => d.clone(),
+                    None => continue,
+                },
+            };
+            let mut ap = HashMap::new();
+            ap.insert("N".to_string(), Object::Reference(ObjectRef::new(id, 0)));
+            dict.insert("AP".to_string(), Object::Dictionary(ap));
+            self.modified_objects
+                .insert(widget.id, Object::Dictionary(dict));
+        }
+        Ok(())
+    }
+
     /// `NeedAppearances` makes readers redraw every field, and a checkbox or
     /// radio is redrawn in ZapfDingbats under the resource name /ZaDb: without
     /// it in /DR, Poppler draws no mark ("Unknown font tag 'ZaDb'").
@@ -1944,7 +2051,7 @@ impl DocumentEditor {
         use crate::extractors::forms::FieldType;
 
         // Collect field data we need before mutating self
-        let fields_to_flush: Vec<(u32, u16, Object, bool)> = {
+        let fields_to_flush: Vec<(u32, u16, Object, bool, Option<String>)> = {
             let mut result = Vec::new();
             for wrapper in self.modified_form_fields.values() {
                 if !wrapper.is_modified() || wrapper.is_new() {
@@ -1966,13 +2073,20 @@ impl DocumentEditor {
                     .map(|ft| *ft == FieldType::Button)
                     .unwrap_or(false);
 
-                result.push((obj_ref.id, obj_ref.gen, new_value, is_button));
+                // A text or choice value is drawn again on its widgets (below).
+                let text = match wrapper.value() {
+                    crate::editor::form_fields::FormFieldValue::Text(s)
+                    | crate::editor::form_fields::FormFieldValue::Choice(s) => Some(s),
+                    _ => None,
+                };
+
+                result.push((obj_ref.id, obj_ref.gen, new_value, is_button, text));
             }
             result
         };
 
         // Now load and update each field object
-        for (obj_id, obj_gen, new_value, is_button) in &fields_to_flush {
+        for (obj_id, obj_gen, new_value, is_button, text) in &fields_to_flush {
             // The name lookup can land on a widget of the field (a radio group's
             // kids share its name): the value belongs on the field, the object
             // carrying /T, so climb to it first.
@@ -2014,6 +2128,9 @@ impl DocumentEditor {
             }
             self.modified_objects
                 .insert(field_ref.id, Object::Dictionary(new_dict));
+            if let Some(text) = text {
+                self.write_widget_appearances(field_ref, text)?;
+            }
         }
 
         // Set /NeedAppearances true in the AcroForm dictionary

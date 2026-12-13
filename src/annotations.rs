@@ -219,7 +219,10 @@ impl PdfDocument {
     }
 
     /// Parse a single annotation object.
-    fn parse_annotation(&self, annot_ref: crate::object::ObjectRef) -> Result<Annotation> {
+    pub(crate) fn parse_annotation(
+        &self,
+        annot_ref: crate::object::ObjectRef,
+    ) -> Result<Annotation> {
         let annot_obj = self.load_object(annot_ref)?;
 
         let dict = annot_obj.as_dict().ok_or_else(|| {
